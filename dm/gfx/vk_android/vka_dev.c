@@ -13,6 +13,9 @@
 #include "vka_tlsig.h"
 #include "vk_android.h"   // PEANUTS: vka_guest_enabled
 #include "vka_auto.h"
+#ifndef VK_DRIVER_ID_MESA_PANVK
+#define VK_DRIVER_ID_MESA_PANVK ((VkDriverId)25)
+#endif
 _Static_assert(VKA_DRV_QCOM == VK_DRIVER_ID_QUALCOMM_PROPRIETARY && VKA_DRV_TURNIP == VK_DRIVER_ID_MESA_TURNIP, "vka_auto.h driver IDs");
 
 // One "[auto] KEY=value because driver_id=N (name)" line for each automatic default by driver this device takes (vka_auto.h), once per run at device creation; a switch
@@ -178,7 +181,7 @@ static int init_once(void) {
 
     uint32_t nde = 0; vk.vkEnumerateDeviceExtensionProperties(V.pd, NULL, &nde, NULL);
     VkExtensionProperties *de = calloc(nde ? nde : 1, sizeof *de); vk.vkEnumerateDeviceExtensionProperties(V.pd, NULL, &nde, de);
-    const char *dext[28]; uint32_t ndext = 0;   // PEANUTS: 28 (the AHardwareBuffer import below)
+    const char *dext[30]; uint32_t ndext = 0;   // PEANUTS: 30 (AHardwareBuffer + global priority)
     { char q[700]; size_t qn = 0; q[0] = 0;   // the vendor's own extensions (tile properties, render pass transforms ...): what a tiler-specific path could use
       for (uint32_t i = 0; i < nde && qn < sizeof q; i++) if (strstr(de[i].extensionName, "_QCOM_")) qn += (size_t)snprintf(q + qn, sizeof q - qn, " %s", de[i].extensionName + 3);
       if (qn) VLOG("device extensions of the vendor:%s", q); }
@@ -217,11 +220,19 @@ static int init_once(void) {
     VkPhysicalDeviceDriverProperties pdr0 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES};
     VkPhysicalDeviceProperties2 pp0 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &pdr0};
     vk.vkGetPhysicalDeviceProperties2(V.pd, &pp0);
+    int is_panvk = (pdr0.driverID == VK_DRIVER_ID_MESA_PANVK) || (strstr(pdr0.driverName, "panvk") != NULL);
+    if (is_panvk) {
+        VLOG("Mali PanVK driver detected (%s): applying Immortalis-G720 fast-path", pdr0.driverInfo);
+    }
     int mesh_qcom = mesh_ext && pdr0.driverID == VK_DRIVER_ID_QUALCOMM_PROPRIETARY && !(mesh_env && *mesh_env);
     int x_mesh = mesh_ext && !(mesh_env && !strcmp(mesh_env, "0")) && !mesh_qcom;
     if (x_mesh) dext[ndext++] = VK_EXT_MESH_SHADER_EXTENSION_NAME;
     int x_ph = has_ext(de, nde, "VK_QCOM_queue_perf_hint");
     if (x_ph) dext[ndext++] = "VK_QCOM_queue_perf_hint";
+    // Mali CSF / PanVK high global queue priority support
+    const char *x_gprio = has_ext(de, nde, VK_KHR_GLOBAL_PRIORITY_EXTENSION_NAME) ? VK_KHR_GLOBAL_PRIORITY_EXTENSION_NAME :
+                          has_ext(de, nde, VK_EXT_GLOBAL_PRIORITY_EXTENSION_NAME) ? VK_EXT_GLOBAL_PRIORITY_EXTENSION_NAME : NULL;
+    if (x_gprio) dext[ndext++] = x_gprio;
     // VK_EXT_device_fault: after a lost device, what the driver knows of the fault (the address a GPU access faulted on, the kind), printed with the hang (fault_report).
     // DM_VK_DEVICE_FAULT=0 (restart) leaves it off
     const char *fault_env = getenv("DM_VK_DEVICE_FAULT");
@@ -297,10 +308,20 @@ static int init_once(void) {
     V.bda = f12.bufferDeviceAddress; V.uab = f12.descriptorBindingSampledImageUpdateAfterBind && f12.descriptorBindingPartiallyBound && f12.runtimeDescriptorArray;
     V.placed = placed && fmp.memoryMapPlaced; V.placed_range = placed && fmp.memoryMapRangePlaced; V.unmap_reserve = placed && fmp.memoryUnmapReserve;
     float prio = 1.f;
-    VkDeviceQueueCreateInfo qci = {VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, .queueFamilyIndex = V.qf, .queueCount = 1, .pQueuePriorities = &prio};
+    VkDeviceQueueGlobalPriorityCreateInfoKHR qprio = {
+        .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_GLOBAL_PRIORITY_CREATE_INFO_KHR,
+        .globalPriority = VK_QUEUE_GLOBAL_PRIORITY_HIGH_KHR
+    };
+    VkDeviceQueueCreateInfo qci = {VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, .pNext = x_gprio ? &qprio : NULL, .queueFamilyIndex = V.qf, .queueCount = 1, .pQueuePriorities = &prio};
     VkDeviceCreateInfo dci = {VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, .pNext = &f2, .queueCreateInfoCount = 1, .pQueueCreateInfos = &qci, .enabledExtensionCount = ndext, .ppEnabledExtensionNames = dext};
     void vka_kgsl_before(int has_ext), vka_kgsl_after(int has_hint); vka_kgsl_before(x_ph);   // the kernel contexts the device's queue gets (the KGSL floor below)
-    if ((r = vk.vkCreateDevice(V.pd, &dci, NULL, &V.dev))) { VRED("vkCreateDevice %d", r); return 0; }
+    r = vk.vkCreateDevice(V.pd, &dci, NULL, &V.dev);
+    if (r && x_gprio) {
+        // Fallback if Android denies HIGH global priority without CAP_SYS_NICE
+        qci.pNext = NULL;
+        r = vk.vkCreateDevice(V.pd, &dci, NULL, &V.dev);
+    }
+    if (r) { VRED("vkCreateDevice %d", r); return 0; }
 #define D(f) vk.f = (PFN_##f)vk.vkGetDeviceProcAddr(V.dev, #f);
     VKA_DEVICE_FNS(D)
 #undef D
@@ -347,7 +368,7 @@ static int init_once(void) {
     vk.vkGetPhysicalDeviceProperties2(V.pd, &p2);
     VLOG("driver: %s (%s), driver ID %d, conformance %u.%u.%u.%u, driver version %#x; %s", pdr.driverName, pdr.driverInfo, pdr.driverID, pdr.conformanceVersion.major,
          pdr.conformanceVersion.minor, pdr.conformanceVersion.subminor, pdr.conformanceVersion.patch, V.props.driverVersion, vka_driver_tag() ? "custom (DM_VK_DRIVER)" : "the system's");
-    V.driver_id = (int)pdr.driverID;
+    V.driver_id = is_panvk ? (int)VK_DRIVER_ID_MESA_PANVK : (int)pdr.driverID;
     // PEANUTS: DM_VK_TU_FLUSHALL=1 (a game option) has the launcher put TU_DEBUG=flushall in the environment (GameActivity.settingsEnv): say what Turnip got
     if (getenv("DM_VK_TU_FLUSHALL") && V.driver_id == VK_DRIVER_ID_MESA_TURNIP) VLOG("DM_VK_TU_FLUSHALL: TU_DEBUG=%s", getenv("TU_DEBUG") ? getenv("TU_DEBUG") : "(unset)");
     // PEANUTS (PR #164): PurpleVK T30 reports 30.2 MHz on this A650, but its timestamp queries read the 19.2 MHz always-on counter (measured against CLOCK_MONOTONIC).
@@ -524,12 +545,13 @@ static void *tls_main(void *arg) {
 }
 static void tl_host_init(void) {
     const char *e = getenv("DM_VK_TL_HOST"); double ms = 0;
-    int probed = !(e && *e), waits = probed ? tl_zero_query_waits(&ms) : 0;
+    int is_panvk = (V.driver_id == VK_DRIVER_ID_MESA_PANVK);
+    int probed = !(e && *e), waits = probed ? (is_panvk ? 1 : tl_zero_query_waits(&ms)) : 0;
     V.tl_host = probed ? waits : atoi(e) != 0;
     pthread_t th;
     if (V.tl_host && pthread_create(&th, NULL, tls_main, NULL)) { VRED("cannot start the timeline signal thread: the GPU signals the timelines"); V.tl_host = 0; }
     else if (V.tl_host) pthread_detach(th);
-    if (probed) VLOG("timelines: a zero-timeout fence query %s (%.1f ms): %s", waits ? "waited for the GPU" : "returned at once", ms,
+    if (probed) VLOG("timelines: %s (%.1f ms): %s", is_panvk ? "PanVK Mesa timeline bypass active" : (waits ? "a zero-timeout fence query waited for the GPU" : "a zero-timeout fence query returned at once"), ms,
                      V.tl_host ? "submissions get fences and the host signals their timeline values (DM_VK_TL_HOST=0: the GPU signals them)" : "the GPU signals the timelines");
     else VLOG("timelines: %s (DM_VK_TL_HOST=%s)", V.tl_host ? "submissions get fences and the host signals their timeline values" : "the GPU signals them", e);
 }

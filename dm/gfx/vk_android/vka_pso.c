@@ -7,6 +7,9 @@
 #if defined(__ANDROID__)
 #include "vka.h"
 #include "vk_android.h"   // PEANUTS: startup pipeline prewarm
+#ifndef VK_DRIVER_ID_MESA_PANVK
+#define VK_DRIVER_ID_MESA_PANVK ((VkDriverId)25)
+#endif
 #include "../../peanuts/peanuts_swhot.h"   // PEANUTS: Smoother next start (learning on): the pipelines a game's runs used (sw_*)
 #include "../../peanuts/peanuts_swtf.h"   // PEANUTS: and the transform feedback capture pipelines they made (sw_tf_*)
 #include "vka_memu_abi.h"
@@ -903,8 +906,9 @@ static VkPipeline gpl_link(pstate *P, const vka_gkey *k, int mode) {   // PEANUT
     if (g_pre_adapt & A_COMBINED) {
         prefskey key; memset(&key, 0, sizeof key); key.pre = pk; key.fs = fk;
         VkPipelineShaderStageCreateInfo both[5]; uint32_t nb = 0; for (uint32_t i = 0; i < npre; i++) both[nb++] = pre[i]; if (fs) both[nb++] = *fs;
+        VkDynamicState dl_comb[24]; VkPipelineDynamicStateCreateInfo dy_comb; dyn_of(P, L_PREFS, dl_comb, &dy_comb);
         VkGraphicsPipelineCreateInfo ci = {VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO, .pNext = &ri0, .stageCount = nb, .pStages = both, .pTessellationState = P->tess ? &P->ts : NULL,
-                                           .pViewportState = &P->vp, .pRasterizationState = &P->rs, .pMultisampleState = &P->ms, .pDepthStencilState = &P->ds, .pDynamicState = &dy[L_PREFS], .layout = P->ci.layout,
+                                           .pViewportState = &P->vp, .pRasterizationState = &P->rs, .pMultisampleState = &P->ms, .pDepthStencilState = &P->ds, .pDynamicState = &dy_comb, .layout = P->ci.layout,
                                            .renderPass = rp};
         if (!(part[nparts++] = lib_make(L_PREFS, &key, sizeof key, &ci, VK_GRAPHICS_PIPELINE_LIBRARY_PRE_RASTERIZATION_SHADERS_BIT_EXT | VK_GRAPHICS_PIPELINE_LIBRARY_FRAGMENT_SHADER_BIT_EXT, NULL, vs_key, fs_key, how))) return VK_NULL_HANDLE;   // PEANUTS: how
     } else {
@@ -980,8 +984,12 @@ static uint64_t mem_avail_mb(void);
 int plat_maps_count(int *max);
 static pthread_mutex_t g_gate_mu = PTHREAD_MUTEX_INITIALIZER; static pthread_cond_t g_gate_cv = PTHREAD_COND_INITIALIZER;
 static vkpg_state g_gate; static _Atomic int g_gate_slots = 1, g_gate_slots_logged; static _Atomic uint64_t g_gate_t, g_gate_frame_wait_ns, g_gate_spec_wait_ns;
-// DM_VK_PSO_SLOTS's default: 1 on Turnip (driverID), 4 elsewhere (vka_psogate.h vkpg_cap_default)
-static int gate_cap(void) { return VKA_ENV("DM_VK_PSO_SLOTS", vkpg_cap_default(V.driver_id == VK_DRIVER_ID_MESA_TURNIP)); }
+// DM_VK_PSO_SLOTS's default: 1 on Turnip, 2 on PanVK (Dimensity 9300+ Cortex-X4/A720), 4 elsewhere
+static int gate_cap(void) {
+    int def = (V.driver_id == VK_DRIVER_ID_MESA_TURNIP) ? vkpg_cap_default(1) :
+              (V.driver_id == VK_DRIVER_ID_MESA_PANVK)  ? 2 : vkpg_cap_default(0);
+    return VKA_ENV("DM_VK_PSO_SLOTS", def);
+}
 static int gate_slots(void) {
     uint64_t t = now_ns(), last = atomic_load(&g_gate_t);
     if ((!last || t - last >= 500000000ull) && atomic_compare_exchange_strong(&g_gate_t, &last, t)) {
@@ -990,7 +998,7 @@ static int gate_slots(void) {
         int cap = gate_cap(), n = vkpg_slots(av, maps, mx, cap), was = atomic_exchange(&g_gate_slots, n);
         if ((n != was || !last) && atomic_fetch_add(&g_gate_slots_logged, 1) < 32)
             VLOG("background pipeline compiles: %d at once (was %d): MemAvailable %llu MiB, memory maps %d of %d (DM_VK_PSO_SLOTS at most %d%s)", n, was, (unsigned long long)av, maps, mx,
-                 cap, getenv("DM_VK_PSO_SLOTS") ? "" : V.driver_id == VK_DRIVER_ID_MESA_TURNIP ? ", 1 on Turnip by default" : "");
+                 cap, getenv("DM_VK_PSO_SLOTS") ? "" : V.driver_id == VK_DRIVER_ID_MESA_TURNIP ? ", 1 on Turnip by default" : V.driver_id == VK_DRIVER_ID_MESA_PANVK ? ", 2 on PanVK by default" : "");
     }
     return atomic_load(&g_gate_slots);
 }
@@ -1711,7 +1719,7 @@ static void cs_build(gval *g, vka_shader *cs, const vka_layout *lay, VkShaderMod
 // compiles (gate_enter 0), cheapest first (as_cost), after the startup prewarm and the list's threads are done; shaders in the .heavy list (long on this driver before) and
 // retyped variants (integer images: their masks are known at the dispatch only; the prewarm list's klen 16 records hold those) are left out. A library with more than
 // DM_VK_CS_WARM_MAX (default 256) compute shaders is left alone: nx2androidX's Monster Hunter Rise (4096 or more) ran a phone out of GPU memory. DM_VK_CS_WARM: 1 on
-// Turnip, 0 elsewhere (measured on Turnip only; on Qualcomm's driver before 512.800 a pipeline also holds ~6 MB outside the process); 0 / 1 to choose
+// Turnip/PanVK, 0 elsewhere; 0 / 1 to choose
 typedef struct { vka_shader *sh; uint64_t cost; } cw_item;
 static int cw_cmp(const void *a, const void *b) { uint64_t x = ((const cw_item *)a)->cost, y = ((const cw_item *)b)->cost; return x < y ? -1 : x > y; }
 static void *cw_main(void *a) {
@@ -1755,7 +1763,8 @@ static void *cw_main(void *a) {
     return NULL;
 }
 static void cw_start(void) {
-    if (!VKA_ENV("DM_VK_CS_WARM", V.driver_id == VK_DRIVER_ID_MESA_TURNIP)) return;   // PEANUTS: Turnip only by default (above)
+    int is_mesa_custom = (V.driver_id == VK_DRIVER_ID_MESA_TURNIP || V.driver_id == VK_DRIVER_ID_MESA_PANVK);
+    if (!VKA_ENV("DM_VK_CS_WARM", is_mesa_custom)) return;   // PEANUTS: Turnip & PanVK enabled by default
     pthread_t th; if (!pthread_create(&th, NULL, cw_main, NULL)) pthread_detach(th);
 }
 // PEANUTS end
