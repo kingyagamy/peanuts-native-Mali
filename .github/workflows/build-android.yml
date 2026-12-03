@@ -40,7 +40,7 @@ jobs:
         working-directory: android/app
         run: |
           chmod +x gradlew
-          ./gradlew assembleDebug -PnxPackEngine=fake -PnxModKits=false -PnxGenericHost=true --no-daemon
+          ./gradlew assembleDebug -PnxGenericHost=true --no-daemon
 
       - name: Upload APK Artifact
         uses: actions/upload-artifact@v4
